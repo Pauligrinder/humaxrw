@@ -21,7 +21,7 @@ from pathlib import Path
 from struct import unpack_from
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
-VERSION = "2026.4"
+VERSION = "2026.5"
 SECTOR = 512
 DIR_ENTRY_SIZE = 128
 TS_PACKET = 188
@@ -94,7 +94,11 @@ def latin_strings(data: bytes, min_len: int = 4) -> list[str]:
 
 def cstring(data: bytes, off: int, maxlen: int) -> str:
     chunk = data[off : off + maxlen]
-    return chunk.split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+    result = chunk.split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+    # Some firmware builds prefix titles/channels with a charset marker.
+    if result.startswith("\x10i7"):
+        return result[3:]
+    return result
 
 
 def human_size(n: int) -> str:
@@ -301,16 +305,33 @@ def _looks_like_superblock(sb: bytes) -> bool:
     return 1 <= spc <= 4096 and dir_lba != 0
 
 
+def num_progs(data: bytes, entry_size: int) -> int:
+    """Count plausible recordings for a candidate .hre entry size.
+
+    Start/end Unix times sit at the same offsets in both 304-byte (9200T) and
+    316-byte (9200C) entries. Prefer the stride that yields more in-range
+    durations — record-list files are often not an exact multiple of either
+    size (trailing padding), and some lengths divide evenly by both.
+    """
+    num = 0
+    for off in range(0, len(data) - entry_size + 1, entry_size):
+        ent = data[off : off + entry_size]
+        start_unix = u32be_bytes(ent, 0x11)
+        end_unix = u32be_bytes(ent, 0x15)
+        duration = end_unix - start_unix
+        if 60 <= duration <= 3600 * 4:
+            num += 1
+    return num
+
+
 def parse_hre_entries(data: bytes) -> list[RecordListEntry]:
     """Parse concatenated .hre / _RECORD_LIST_ bytes (after dword-swap)."""
-    if len(data) >= HRE_SIZE_9200 and len(data) % HRE_SIZE_9200 == 0:
-        entry_size = HRE_SIZE_9200
-    elif len(data) >= HRE_SIZE_9200C and len(data) % HRE_SIZE_9200C == 0:
-        entry_size = HRE_SIZE_9200C
-    elif len(data) >= HRE_SIZE_9200:
+    if len(data) < HRE_SIZE_9200:
+        return []
+    if num_progs(data, HRE_SIZE_9200) > num_progs(data, HRE_SIZE_9200C):
         entry_size = HRE_SIZE_9200
     else:
-        return []
+        entry_size = HRE_SIZE_9200C
 
     out: list[RecordListEntry] = []
     for off in range(0, len(data) - entry_size + 1, entry_size):
@@ -327,8 +348,12 @@ def parse_hre_entries(data: bytes) -> list[RecordListEntry]:
         b = u32le(ent, 0x08) & 0x00FFFF00
         if a == 0 and b == 0 and start_unix == 0:
             continue
-        title = cstring(ent, 0x1C, 0x31)
-        channel = cstring(ent, 0x4D, 0x28)
+        if entry_size == HRE_SIZE_9200:
+            title = cstring(ent, 0x19, 0x31)
+            channel = cstring(ent, 0x4D, 0x19)
+        else:
+            title = cstring(ent, 0x1C, 0x31)
+            channel = cstring(ent, 0x4D, 0x28)
         if not title and not channel and start_unix == 0:
             continue
         out.append(
@@ -350,7 +375,7 @@ class HumaxDisk:
         self._fp: Optional[BinaryIO] = None
         self.size = 0
         self.partitions: list[Partition] = []
-        self._fat: Optional[bytes] = None
+        self._fats: dict[int, bytes] = {}
         self._av_dir: list[DirEntry] = []
         self._meta_dir: list[DirEntry] = []
         self._recordings: Optional[list[Recording]] = None
@@ -469,20 +494,28 @@ class HumaxDisk:
             )
         return entries
 
-    def _load_fat(self) -> bytes:
-        if self._fat is None:
-            p = self.partitions[0]
-            self._fat = self.read_lba(p.fat_lba, p.fat_size_lba)
-        return self._fat
+    def _file_partition(self, entry: DirEntry) -> Partition:
+        # _RECORD_LIST_ lives on the metadata volume and can be fragmented;
+        # follow that partition's FAT rather than the AV volume's.
+        if entry.name.upper() == "_RECORD_LIST_" and len(self.partitions) > 1:
+            return self.partitions[1]
+        return self.partitions[0]
 
-    def _fat_next(self, cluster: int) -> Optional[int]:
-        return fat_next_cluster(self._load_fat(), cluster)
+    def _load_fat(self, part: Partition) -> bytes:
+        fat = self._fats.get(part.index)
+        if fat is None:
+            fat = self.read_lba(part.fat_lba, part.fat_size_lba)
+            self._fats[part.index] = fat
+        return fat
+
+    def _fat_next(self, part: Partition, cluster: int) -> Optional[int]:
+        return fat_next_cluster(self._load_fat(part), cluster)
 
     def iter_file_clusters(self, entry: DirEntry) -> Iterator[int]:
-        part = self.partitions[0]
+        part = self._file_partition(entry)
         nclus = max(1, (entry.sectors + part.spc - 1) // part.spc)
         start_c = (entry.start_lba - part.data_lba) // part.spc
-        fat_n = len(self._load_fat()) // 4
+        fat_n = len(self._load_fat(part)) // 4
         seen: set[int] = set()
         c = start_c
         for _ in range(nclus):
@@ -490,14 +523,14 @@ class HumaxDisk:
                 break
             seen.add(c)
             yield c
-            nxt = self._fat_next(c)
+            nxt = self._fat_next(part, c)
             if nxt is None:
                 break
             c = nxt
 
     def iter_file_bytes(self, entry: DirEntry) -> Iterator[bytes]:
         """Read the file, dword-swap MPEG-TS, yield chunks."""
-        part = self.partitions[0]
+        part = self._file_partition(entry)
         remaining = entry.size
         cluster_bytes = part.spc * SECTOR
         start_c = (entry.start_lba - part.data_lba) // part.spc
@@ -538,7 +571,8 @@ class HumaxDisk:
         for entry in self._meta_dir:
             if entry.name.upper() != "_RECORD_LIST_":
                 continue
-            data = self.read_meta_file(entry)
+            # Follow the metadata FAT so a fragmented record list is fully read.
+            data = b"".join(self.iter_file_bytes(entry))
             for rec in parse_hre_entries(data):
                 by_num[rec.number] = rec
             break
@@ -598,7 +632,7 @@ class HumaxDisk:
         for s in strings[1:]:
             s = s.strip()
             if len(s) >= 12 and s != title:
-                synopsis = s
+                synopsis = s[2:] if s.startswith("i7") else s
                 break
         return title, synopsis
 
@@ -702,7 +736,7 @@ def extract_recording(
                 f"\r  {current_name}: {human_size(written)} / "
                 f"{human_size(rec.size)} ({pct:5.1f}%)"
             )
-            print(f"{msg}\x1b[K", end="", file=sys.stderr, flush=True)
+            print(f"{msg}", "  ", end="", file=sys.stderr, flush=True)
 
     def open_part() -> None:
         nonlocal out, part_written, current_name
